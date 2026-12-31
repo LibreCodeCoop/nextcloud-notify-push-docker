@@ -65,9 +65,11 @@ jobs:
             --env DATABASE_PREFIX=oc_ \
             notify_push:test
 
+          # The app's own self test shares a token with the server through Redis in the same way.
+          docker exec "${{ job.services.redis.id }}" redis-cli set test-token test
           for attempt in $(seq 1 30); do
             docker exec "${{ job.services.redis.id }}" redis-cli publish notify_test_cookie 42
-            cookie="$(curl --silent --max-time 5 http://127.0.0.1:7867/test/cookie || true)"
+            cookie="$(curl --silent --max-time 5 --header 'token: test' http://127.0.0.1:7867/test/cookie || true)"
             if [ "$cookie" = 42 ]; then
               echo "The server answered with the value sent through Redis."
               exit 0
