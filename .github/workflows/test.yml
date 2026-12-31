@@ -1,0 +1,137 @@
+name: Test
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: Image builds and starts
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    services:
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-retries 10
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: nextcloud
+          POSTGRES_PASSWORD: nextcloud
+          POSTGRES_DB: nextcloud
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nextcloud"
+          --health-interval 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        run: docker build --tag notify_push:test notify_push
+
+      - name: Check the version
+        run: |
+          expected="$(sed -n 's:.*<version>\(.*\)</version>.*:\1:p' notify_push/appinfo/info.xml)"
+          actual="$(docker run --rm notify_push:test /notify_push --version)"
+          echo "$actual"
+          test "$actual" = "notify_push $expected"
+
+      - name: Start the server and send it a message through Redis
+        run: |
+          docker run --detach --name notify_push --network host \
+            --env PORT=7867 \
+            --env NEXTCLOUD_URL=http://127.0.0.1 \
+            --env REDIS_URL=redis://127.0.0.1:6379 \
+            --env DATABASE_URL=postgres://nextcloud:nextcloud@127.0.0.1:5432/nextcloud \
+            --env DATABASE_PREFIX=oc_ \
+            notify_push:test
+
+          for attempt in $(seq 1 30); do
+            docker exec "${{ job.services.redis.id }}" redis-cli publish notify_test_cookie 42
+            cookie="$(curl --silent --max-time 5 http://127.0.0.1:7867/test/cookie || true)"
+            if [ "$cookie" = 42 ]; then
+              echo "The server answered with the value sent through Redis."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "The server did not answer as expected. Last answer: $cookie"
+          exit 1
+
+      - name: Print server logs
+        if: always()
+        run: docker logs notify_push
+
+  rust:
+    name: Rust tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Run tests
+        working-directory: notify_push
+        run: cargo test --locked
+
+  phpunit:
+    name: PHPUnit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      # The newest Nextcloud version whose own test classes use PHPUnit 9, like this app.
+      - name: Checkout Nextcloud
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: nextcloud/server
+          ref: stable31
+          submodules: true
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: repository
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: ctype, curl, dom, fileinfo, gd, intl, mbstring, openssl, pdo_sqlite, posix, simplexml, xmlreader, xmlwriter, zip, zlib
+          coverage: none
+
+      - name: Install the app and Nextcloud
+        run: |
+          mv repository/notify_push apps/notify_push
+          composer --working-dir=apps/notify_push/vendor-bin/phpunit install --no-interaction --no-progress --prefer-dist
+          mkdir data
+          ./occ maintenance:install --verbose --database=sqlite --admin-user=admin --admin-pass=admin
+          ./occ app:enable --force notify_push
+
+      - name: Run PHPUnit
+        working-directory: apps/notify_push
+        run: vendor-bin/phpunit/vendor/bin/phpunit -c tests/phpunit.xml --fail-on-warning
